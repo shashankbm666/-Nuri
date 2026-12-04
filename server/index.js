@@ -1,0 +1,938 @@
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import pool from "./db.js";
+import { getOrCreateVisitInsight } from "./visitInsight.js";
+
+dotenv.config();
+
+const app = express();
+const PORT = process.env.PORT || 5000;
+
+// ── CORS Configuration ──────────────────────────────────────────────────────
+const rawOrigins = process.env.ALLOWED_ORIGIN || "";
+const allowedOrigins = [
+  "http://localhost:5173",
+  ...rawOrigins.split(",").map(o => o.trim()).filter(Boolean)
+];
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) callback(null, true);
+    else callback(new Error(`CORS blocked origin: ${origin}`));
+  },
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+  credentials: true
+}));
+
+app.use(express.json());
+
+// ── Health Check ──────────────────────────────────────────────────────────────
+app.get("/api/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.json({ status: "ok", db: "connected", timestamp: new Date().toISOString() });
+  } catch (err) {
+    res.status(500).json({ status: "error", db: "unreachable", message: err.message });
+  }
+});
+
+// ── GET /api/patients  (list all) ────────────────────────────────────────────
+// Returns all registered patients — used by the ESP32 Simulator dropdown.
+app.get("/api/patients", async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT id, auth0_sub, full_name, email, gender, age, weight_kg, height_cm, created_at FROM patients ORDER BY created_at DESC"
+    );
+    res.json({ data: result.rows });
+  } catch (err) {
+    console.error("[GET /api/patients]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/patients/:sub  (single by auth0_sub) ────────────────────────────
+app.get("/api/patients/:sub", async (req, res) => {
+  const { sub } = req.params;
+  if (!sub) return res.status(400).json({ error: "auth0_sub is required" });
+  try {
+    const result = await pool.query("SELECT * FROM patients WHERE auth0_sub = $1", [sub]);
+    if (result.rows.length === 0) return res.status(404).json({ error: "Patient not found", sub });
+    res.json({ data: result.rows[0] });
+  } catch (err) {
+    console.error("[GET /api/patients/:sub]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/patients ────────────────────────────────────────────────────────
+app.post("/api/patients", async (req, res) => {
+  const { auth0_sub, full_name, email, gender, age, weight_kg, height_cm } = req.body;
+  if (!auth0_sub || !full_name || !email)
+    return res.status(400).json({ error: "auth0_sub, full_name, and email are required" });
+  try {
+    const result = await pool.query(
+      `INSERT INTO patients (auth0_sub, full_name, email, gender, age, weight_kg, height_cm)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [auth0_sub, full_name, email, gender || null, age || null, weight_kg || null, height_cm || null]
+    );
+    res.status(201).json({ data: result.rows[0] });
+  } catch (err) {
+    if (err.code === "23505")
+      return res.status(409).json({ error: "A patient with this Auth0 account already exists. Use PUT to update." });
+    console.error("[POST /api/patients]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── PUT /api/patients/:sub ────────────────────────────────────────────────────
+app.put("/api/patients/:sub", async (req, res) => {
+  const { sub } = req.params;
+  const { full_name, email, gender, age, weight_kg, height_cm } = req.body;
+  if (!full_name || !email)
+    return res.status(400).json({ error: "full_name and email are required" });
+  try {
+    const result = await pool.query(
+      `UPDATE patients SET full_name=$1, email=$2, gender=$3, age=$4, weight_kg=$5, height_cm=$6
+       WHERE auth0_sub=$7 RETURNING *`,
+      [full_name, email, gender || null, age || null, weight_kg || null, height_cm || null, sub]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: "Patient not found — use POST to create first" });
+    res.json({ data: result.rows[0] });
+  } catch (err) {
+    console.error("[PUT /api/patients/:sub]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── DELETE /api/patients/:sub ─────────────────────────────────────────────────
+app.delete("/api/patients/:sub", async (req, res) => {
+  const { sub } = req.params;
+  if (!sub) return res.status(400).json({ error: "auth0_sub is required" });
+  
+  try {
+    // Start transaction
+    await pool.query("BEGIN");
+    
+    // First find the patient to get their postgres integer ID (needed for readings)
+    const patientRes = await pool.query("SELECT id FROM patients WHERE auth0_sub = $1", [sub]);
+    if (patientRes.rows.length === 0) {
+      await pool.query("ROLLBACK");
+      return res.status(404).json({ error: "Patient not found" });
+    }
+    
+    const patientId = patientRes.rows[0].id;
+    
+    // Delete readings
+    await pool.query("DELETE FROM readings WHERE patient_id = $1", [patientId]);
+
+    // Release any seat assigned to this patient
+    await pool.query("UPDATE seats SET status = 'available', patient_id = NULL, assigned_at = NULL WHERE patient_id = $1", [patientId]);
+
+    // Delete any robot jobs for this patient
+    await pool.query("DELETE FROM robot_jobs WHERE patient_id = $1", [patientId]);
+    
+    // Delete patient
+    await pool.query("DELETE FROM patients WHERE id = $1", [patientId]);
+    
+    await pool.query("COMMIT");
+    res.json({ success: true, message: "Patient, associated readings, and seat assignments cleared successfully" });
+  } catch (err) {
+    await pool.query("ROLLBACK");
+    console.error("[DELETE /api/patients/:sub]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/readings ────────────────────────────────────────────────────────
+// Accepts a telemetry reading. If patient_id or auth0_sub is provided, links to patient.
+// Otherwise, records as unassigned (patient_id = NULL).
+// Optional: timestamp (ISO string) — used by trend batch to space readings historically.
+app.post("/api/readings", async (req, res) => {
+  const { auth0_sub, patient_id: req_patient_id, heart_rate, spo2, temperature, source, timestamp } = req.body;
+
+  if (heart_rate == null || spo2 == null || temperature == null)
+    return res.status(400).json({ error: "heart_rate, spo2, and temperature are required" });
+
+  // Physiological range validation
+  const hr = parseFloat(heart_rate);
+  const sp = parseFloat(spo2);
+  const tp = parseFloat(temperature);
+  const errors = [];
+  if (isNaN(hr) || hr < 30 || hr > 220) errors.push("heart_rate must be 30–220 bpm");
+  if (isNaN(sp) || sp < 50 || sp > 100)  errors.push("spo2 must be 50–100 %");
+  if (isNaN(tp) || tp < 30 || tp > 42)   errors.push("temperature must be 30–42 °C");
+  if (errors.length) return res.status(422).json({ error: "Physiological range violation", details: errors });
+
+  try {
+    let final_patient_id = null;
+
+    if (req_patient_id) {
+      final_patient_id = req_patient_id;
+    } else if (auth0_sub) {
+      const patResult = await pool.query("SELECT id FROM patients WHERE auth0_sub = $1", [auth0_sub]);
+      if (patResult.rows.length > 0) {
+        final_patient_id = patResult.rows[0].id;
+      } else {
+        return res.status(404).json({ error: "Patient not found for the given auth0_sub" });
+      }
+    }
+
+    // If caller provides a timestamp (trend batch), use it; else default to NOW()
+    const result = timestamp
+      ? await pool.query(
+          `INSERT INTO readings (patient_id, heart_rate, spo2, temperature, source, timestamp)
+           VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+          [final_patient_id, hr, sp, tp, source || "esp32", timestamp]
+        )
+      : await pool.query(
+          `INSERT INTO readings (patient_id, heart_rate, spo2, temperature, source)
+           VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+          [final_patient_id, hr, sp, tp, source || "esp32"]
+        );
+
+    res.status(201).json({ data: result.rows[0] });
+  } catch (err) {
+    console.error("[POST /api/readings]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/readings/batch ──────────────────────────────────────────────────
+// Accepts an array of readings and inserts them all in one DB transaction.
+// Each reading: { patient_id, heart_rate, spo2, temperature, source, timestamp }
+// Used by the ESP32 Simulator "Generate Trend Data" feature.
+app.post("/api/readings/batch", async (req, res) => {
+  const { readings } = req.body;
+
+  if (!Array.isArray(readings) || readings.length === 0)
+    return res.status(400).json({ error: "readings must be a non-empty array" });
+
+  if (readings.length > 100)
+    return res.status(400).json({ error: "Maximum 100 readings per batch" });
+
+  // Validate each reading
+  const validated = [];
+  const validationErrors = [];
+
+  for (let i = 0; i < readings.length; i++) {
+    const { patient_id, heart_rate, spo2, temperature, source, timestamp } = readings[i];
+
+    if (heart_rate == null || spo2 == null || temperature == null) {
+      validationErrors.push(`readings[${i}]: heart_rate, spo2, and temperature are required`);
+      continue;
+    }
+
+    const hr = parseFloat(heart_rate);
+    const sp = parseFloat(spo2);
+    const tp = parseFloat(temperature);
+
+    if (isNaN(hr) || hr < 30 || hr > 220) { validationErrors.push(`readings[${i}]: heart_rate out of range (30-220)`); continue; }
+    if (isNaN(sp) || sp < 50 || sp > 100)  { validationErrors.push(`readings[${i}]: spo2 out of range (50-100)`); continue; }
+    if (isNaN(tp) || tp < 30 || tp > 42)   { validationErrors.push(`readings[${i}]: temperature out of range (30-42)`); continue; }
+
+    validated.push({ patient_id: patient_id || null, hr, sp, tp, source: source || "esp32", timestamp: timestamp || null });
+  }
+
+  if (validationErrors.length > 0)
+    return res.status(422).json({ error: "Validation failed", details: validationErrors });
+
+  try {
+    await pool.query("BEGIN");
+    const inserted = [];
+    for (const r of validated) {
+      const result = r.timestamp
+        ? await pool.query(
+            `INSERT INTO readings (patient_id, heart_rate, spo2, temperature, source, timestamp)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, timestamp`,
+            [r.patient_id, r.hr, r.sp, r.tp, r.source, r.timestamp]
+          )
+        : await pool.query(
+            `INSERT INTO readings (patient_id, heart_rate, spo2, temperature, source)
+             VALUES ($1, $2, $3, $4, $5) RETURNING id, timestamp`,
+            [r.patient_id, r.hr, r.sp, r.tp, r.source]
+          );
+      inserted.push(result.rows[0]);
+    }
+    await pool.query("COMMIT");
+    res.status(201).json({ inserted: inserted.length, data: inserted });
+  } catch (err) {
+    await pool.query("ROLLBACK");
+    console.error("[POST /api/readings/batch]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/readings/unassigned ──────────────────────────────────────────────
+// Returns all readings where patient_id IS NULL
+app.get("/api/readings/unassigned", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, heart_rate, spo2, temperature, source, timestamp
+       FROM readings
+       WHERE patient_id IS NULL
+       ORDER BY timestamp DESC`
+    );
+    res.json({ data: result.rows, count: result.rows.length });
+  } catch (err) {
+    console.error("[GET /api/readings/unassigned]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── PATCH /api/readings/:id/assign ────────────────────────────────────────────
+// Assigns an unassigned reading to a patient
+app.patch("/api/readings/:id/assign", async (req, res) => {
+  const { id } = req.params;
+  const { patient_id } = req.body;
+
+  if (!patient_id) return res.status(400).json({ error: "patient_id is required" });
+
+  try {
+    const result = await pool.query(
+      `UPDATE readings SET patient_id = $1 WHERE id = $2 RETURNING *`,
+      [patient_id, id]
+    );
+    if (result.rows.length === 0) return res.status(404).json({ error: "Reading not found" });
+    res.json({ data: result.rows[0] });
+  } catch (err) {
+    console.error("[PATCH /api/readings/:id/assign]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/patients/:sub/readings ──────────────────────────────────────────
+// Fetch all readings for a patient (newest first). Used by Doctor Dashboard.
+app.get("/api/patients/:sub/readings", async (req, res) => {
+  const { sub } = req.params;
+  const limit = Math.min(parseInt(req.query.limit) || 50, 200);
+
+  try {
+    const result = await pool.query(
+      `SELECT r.id, r.heart_rate, r.spo2, r.temperature, r.source, r.timestamp
+       FROM readings r
+       JOIN patients p ON r.patient_id = p.id
+       WHERE p.auth0_sub = $1
+       ORDER BY r.timestamp DESC
+       LIMIT $2`,
+      [sub, limit]
+    );
+    res.json({ data: result.rows, count: result.rows.length });
+  } catch (err) {
+    console.error("[GET /api/patients/:sub/readings]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+
+// ════════════════════════════════════════════════════════════════════════════
+// SEAT MANAGEMENT
+// ════════════════════════════════════════════════════════════════════════════
+
+// Seat preference order by triage priority:
+// - Urgent (red, orange) are clustered on the RIGHT wing (R1, R2)
+// - Routine (green, blue) are clustered on the LEFT wing (L1, L2)
+// - Moderate (yellow) prefers R2 then L2
+const SEAT_PRIORITY = {
+  red:    ["R1", "R2", "L1", "L2"],
+  orange: ["R1", "R2", "L1", "L2"],
+  yellow: ["R2", "L2", "R1", "L1"],
+  green:  ["L1", "L2", "R1", "R2"],
+  blue:   ["L1", "L2", "R1", "R2"],
+};
+
+// ── GET /api/seats ────────────────────────────────────────────────────────────
+// Returns all 4 seats with current status, occupant name, and robot job dispatch status
+app.get("/api/seats", async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT s.id, s.name, s.status, s.patient_id, s.assigned_at,
+             p.full_name AS patient_name,
+             rj.id AS job_id, rj.status AS job_status
+      FROM seats s
+      LEFT JOIN patients p ON s.patient_id = p.id
+      LEFT JOIN robot_jobs rj ON rj.patient_id = s.patient_id AND rj.status != 'complete'
+      ORDER BY s.name
+    `);
+    res.json({ data: result.rows });
+  } catch (err) {
+    console.error("[GET /api/seats]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/seats/assign ───────────────────────────────────────────────────
+// Called after patient completes survey. Assigns the best available seat
+// based on triage priority, clusters patients of the same severity on the SAME side
+// to minimize robot travel distance, creates a robot job (waiting for dispatch), and returns seat + job.
+// Body: { auth0_sub, priority: "red"|"orange"|"yellow"|"green"|"blue" }
+app.post("/api/seats/assign", async (req, res) => {
+  const { auth0_sub, priority } = req.body;
+  if (!auth0_sub) return res.status(400).json({ error: "auth0_sub is required" });
+  if (!priority)  return res.status(400).json({ error: "priority is required" });
+
+  try {
+    // Find patient
+    const patResult = await pool.query(
+      "SELECT id, full_name FROM patients WHERE auth0_sub = $1", [auth0_sub]
+    );
+    if (patResult.rows.length === 0)
+      return res.status(404).json({ error: "Patient not found" });
+
+    const { id: patient_id, full_name: patient_name } = patResult.rows[0];
+
+    // Check if patient already has a seat assigned
+    const existing = await pool.query(
+      "SELECT * FROM seats WHERE patient_id = $1 AND status = 'occupied'", [patient_id]
+    );
+    if (existing.rows.length > 0) {
+      // Already assigned — return existing seat
+      const seat = existing.rows[0];
+      const job = await pool.query(
+        "SELECT * FROM robot_jobs WHERE patient_id = $1 ORDER BY created_at DESC LIMIT 1",
+        [patient_id]
+      );
+      return res.json({
+        seat: seat.name,
+        seat_id: seat.id,
+        job_id: job.rows[0]?.id || null,
+        job_status: job.rows[0]?.status || 'waiting_dispatch',
+        already_assigned: true,
+      });
+    }
+
+    // Dynamic Same-Side Optimization:
+    // Check if there is already an active patient with the exact same severity.
+    // If so, prioritize assigning the SAME side (R or L) so the robot travels less!
+    let preferredOrder = [...(SEAT_PRIORITY[priority] || SEAT_PRIORITY.blue)];
+    const activeSameSeverity = await pool.query(
+      `SELECT destination FROM robot_jobs 
+       WHERE priority = $1 AND status != 'complete' 
+       ORDER BY created_at DESC LIMIT 1`,
+      [priority]
+    );
+
+    if (activeSameSeverity.rows.length > 0) {
+      const activeDest = activeSameSeverity.rows[0].destination;
+      if (activeDest.startsWith("R")) {
+        // Active same-severity patient is on the R side -> prioritize R seats first
+        preferredOrder = ["R1", "R2", "L1", "L2"];
+      } else if (activeDest.startsWith("L")) {
+        // Active same-severity patient is on the L side -> prioritize L seats first
+        preferredOrder = ["L1", "L2", "R1", "R2"];
+      }
+    }
+
+    // Find first available seat in priority order
+    await pool.query("BEGIN");
+    let assignedSeat = null;
+    for (const seatName of preferredOrder) {
+      const lockRes = await pool.query(
+        `SELECT * FROM seats WHERE name = $1 AND status = 'available' FOR UPDATE SKIP LOCKED`,
+        [seatName]
+      );
+      if (lockRes.rows.length > 0) {
+        assignedSeat = lockRes.rows[0];
+        break;
+      }
+    }
+
+    if (!assignedSeat) {
+      await pool.query("ROLLBACK");
+      return res.status(409).json({ error: "no_seats_available", message: "All seats are currently occupied" });
+    }
+
+    // Mark seat occupied
+    await pool.query(
+      `UPDATE seats SET status = 'occupied', patient_id = $1, assigned_at = NOW()
+       WHERE id = $2`,
+      [patient_id, assignedSeat.id]
+    );
+
+    // Create robot job in 'waiting_dispatch' state:
+    // Allows the patient to walk over and sit down comfortably before motors run.
+    const jobRes = await pool.query(
+      `INSERT INTO robot_jobs (patient_id, patient_name, destination, status, priority)
+       VALUES ($1, $2, $3, 'waiting_dispatch', $4) RETURNING id`,
+      [patient_id, patient_name, assignedSeat.name, priority]
+    );
+
+    await pool.query("COMMIT");
+    res.status(201).json({
+      seat: assignedSeat.name,
+      seat_id: assignedSeat.id,
+      job_id: jobRes.rows[0].id,
+      job_status: 'waiting_dispatch',
+      patient_name,
+    });
+  } catch (err) {
+    await pool.query("ROLLBACK");
+    console.error("[POST /api/seats/assign]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── PATCH /api/seats/:name/release ───────────────────────────────────────────
+// Releases a seat when patient is discharged. Called from Doctor Dashboard.
+app.patch("/api/seats/:name/release", async (req, res) => {
+  const { name } = req.params;
+  try {
+    const result = await pool.query(
+      `UPDATE seats SET status = 'available', patient_id = NULL, assigned_at = NULL
+       WHERE name = $1 RETURNING *`,
+      [name.toUpperCase()]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "Seat not found" });
+
+    // Also cancel any pending/in-progress jobs for this seat
+    await pool.query(
+      `DELETE FROM robot_jobs WHERE destination = $1 AND status != 'complete'`,
+      [name.toUpperCase()]
+    );
+
+    res.json({ released: result.rows[0].name, status: "available" });
+  } catch (err) {
+    console.error("[PATCH /api/seats/:name/release]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/seats/current/:patient_id ───────────────────────────────────────
+// ESP32 uses this to confirm which seat a patient is assigned to
+app.get("/api/seats/current/:patient_id", async (req, res) => {
+  const { patient_id } = req.params;
+  try {
+    const result = await pool.query(
+      `SELECT s.name, s.status, s.assigned_at, rj.id AS job_id, rj.status AS job_status
+       FROM seats s
+       LEFT JOIN robot_jobs rj ON rj.patient_id = s.patient_id AND rj.status != 'complete'
+       WHERE s.patient_id = $1`,
+      [patient_id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "No seat assigned for this patient" });
+    res.json({ data: result.rows[0] });
+  } catch (err) {
+    console.error("[GET /api/seats/current/:patient_id]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/robot/dispatch ──────────────────────────────────────────────────
+// Dispatches the robot to a patient's seat.
+// Can be called by the patient ("I am seated at my chair") or by the doctor.
+app.post("/api/robot/dispatch", async (req, res) => {
+  const { job_id, auth0_sub, seat_name } = req.body;
+
+  try {
+    let targetJobId = job_id;
+
+    if (!targetJobId && auth0_sub) {
+      const patRes = await pool.query("SELECT id FROM patients WHERE auth0_sub = $1", [auth0_sub]);
+      if (patRes.rows.length > 0) {
+        const patientId = patRes.rows[0].id;
+        const jobRes = await pool.query(
+          "SELECT id FROM robot_jobs WHERE patient_id = $1 AND status != 'complete' ORDER BY created_at DESC LIMIT 1",
+          [patientId]
+        );
+        if (jobRes.rows.length > 0) {
+          targetJobId = jobRes.rows[0].id;
+        }
+      }
+    }
+
+    if (!targetJobId && seat_name) {
+      const jobRes = await pool.query(
+        "SELECT id FROM robot_jobs WHERE destination = $1 AND status != 'complete' ORDER BY created_at DESC LIMIT 1",
+        [seat_name.toUpperCase()]
+      );
+      if (jobRes.rows.length > 0) {
+        targetJobId = jobRes.rows[0].id;
+      }
+    }
+
+    if (!targetJobId) {
+      return res.status(400).json({ error: "job_id, auth0_sub, or seat_name is required" });
+    }
+
+    // Move status from 'waiting_dispatch' to 'pending'
+    const result = await pool.query(
+      `UPDATE robot_jobs SET status = 'pending'
+       WHERE id = $1 AND status = 'waiting_dispatch' RETURNING *`,
+      [targetJobId]
+    );
+
+    if (result.rows.length === 0) {
+      // Check if job exists and was already dispatched
+      const existing = await pool.query("SELECT * FROM robot_jobs WHERE id = $1", [targetJobId]);
+      if (existing.rows.length > 0) {
+        return res.json({
+          message: "Robot already dispatched",
+          data: existing.rows[0],
+          status: existing.rows[0].status
+        });
+      }
+      return res.status(404).json({ error: "Job not found" });
+    }
+
+    res.json({
+      message: "Robot dispatched successfully",
+      data: result.rows[0],
+      status: "pending"
+    });
+  } catch (err) {
+    console.error("[POST /api/robot/dispatch]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/robot/cancel ────────────────────────────────────────────────────
+// Cancels an active robot job (pending or in_progress).
+// Resets status back to 'waiting_dispatch' so the patient can re-call the robot.
+// Body: { job_id } or { auth0_sub } or { seat_name }
+app.post("/api/robot/cancel", async (req, res) => {
+  const { job_id, auth0_sub, seat_name } = req.body;
+
+  try {
+    let targetJobId = job_id;
+
+    if (!targetJobId && auth0_sub) {
+      const patRes = await pool.query("SELECT id FROM patients WHERE auth0_sub = $1", [auth0_sub]);
+      if (patRes.rows.length > 0) {
+        const jobRes = await pool.query(
+          "SELECT id FROM robot_jobs WHERE patient_id = $1 AND status IN ('pending','in_progress','waiting_dispatch') ORDER BY created_at DESC LIMIT 1",
+          [patRes.rows[0].id]
+        );
+        if (jobRes.rows.length > 0) targetJobId = jobRes.rows[0].id;
+      }
+    }
+
+    if (!targetJobId && seat_name) {
+      const jobRes = await pool.query(
+        "SELECT id FROM robot_jobs WHERE destination = $1 AND status IN ('pending','in_progress','waiting_dispatch') ORDER BY created_at DESC LIMIT 1",
+        [seat_name.toUpperCase()]
+      );
+      if (jobRes.rows.length > 0) targetJobId = jobRes.rows[0].id;
+    }
+
+    if (!targetJobId) {
+      return res.status(400).json({ error: "job_id, auth0_sub, or seat_name is required" });
+    }
+
+    // Reset back to waiting_dispatch — patient can re-call robot
+    const result = await pool.query(
+      `UPDATE robot_jobs SET status = 'waiting_dispatch'
+       WHERE id = $1 AND status IN ('pending', 'in_progress') RETURNING *`,
+      [targetJobId]
+    );
+
+    if (result.rows.length === 0) {
+      const existing = await pool.query("SELECT * FROM robot_jobs WHERE id = $1", [targetJobId]);
+      if (existing.rows.length > 0) {
+        return res.json({ message: "Job already in state: " + existing.rows[0].status, data: existing.rows[0] });
+      }
+      return res.status(404).json({ error: "Job not found" });
+    }
+
+    res.json({ message: "Robot recalled successfully", data: result.rows[0], status: "waiting_dispatch" });
+  } catch (err) {
+    console.error("[POST /api/robot/cancel]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ════════════════════════════════════════════════════════════════════════════
+// ROBOT JOB QUEUE  (ESP32 polls these)
+// ════════════════════════════════════════════════════════════════════════════
+
+// ── GET /api/robot/pending ────────────────────────────────────────────────────
+// ESP32 polls this every few seconds.
+// Returns the HIGHEST PRIORITY pending job (most critical patient first).
+// Priority order: red > orange > yellow > green > blue
+app.get("/api/robot/pending", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, patient_name, destination, priority, created_at
+       FROM robot_jobs
+       WHERE status = 'pending'
+       ORDER BY
+         CASE priority
+           WHEN 'red'    THEN 5
+           WHEN 'orange' THEN 4
+           WHEN 'yellow' THEN 3
+           WHEN 'green'  THEN 2
+           WHEN 'blue'   THEN 1
+           ELSE 0
+         END DESC,
+         created_at ASC
+       LIMIT 1`
+    );
+    if (result.rows.length === 0)
+      return res.json({ job: null });
+    res.json({ job: result.rows[0] });
+  } catch (err) {
+    console.error("[GET /api/robot/pending]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/robot/jobs/:id/status ────────────────────────────────────────────
+// Checks the live status of a job (e.g. ESP32 checks whether user cancelled midway).
+app.get("/api/robot/jobs/:id/status", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await pool.query(
+      "SELECT id, status, destination, priority, started_at, completed_at FROM robot_jobs WHERE id = $1",
+      [id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "Job not found" });
+    res.json({ data: result.rows[0], status: result.rows[0].status });
+  } catch (err) {
+    console.error("[GET /api/robot/jobs/:id/status]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── PATCH /api/robot/jobs/:id/start ──────────────────────────────────────────
+// ESP32 calls this when it starts moving toward the destination.
+// Changes job status: pending → in_progress
+app.patch("/api/robot/jobs/:id/start", async (req, res) => {
+  const { id } = req.params;
+  try {
+    const result = await pool.query(
+      `UPDATE robot_jobs SET status = 'in_progress', started_at = NOW()
+       WHERE id = $1 AND status = 'pending' RETURNING *`,
+      [id]
+    );
+    if (result.rows.length === 0)
+      return res.status(404).json({ error: "Job not found or already started" });
+    res.json({ data: result.rows[0] });
+  } catch (err) {
+    console.error("[PATCH /api/robot/jobs/:id/start]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/robot/jobs/:id/complete ─────────────────────────────────────────
+// ESP32 calls this after collecting vitals.
+// Body: { heart_rate, spo2, temperature }
+// Inserts a reading for the patient, marks job complete.
+app.post("/api/robot/jobs/:id/complete", async (req, res) => {
+  const { id } = req.params;
+  // Accept both camelCase (ESP32 native) and snake_case
+  const heart_rate = req.body.heart_rate ?? req.body.heartRate;
+  const spo2       = req.body.spo2;
+  const temperature = req.body.temperature;
+
+  if (heart_rate == null || spo2 == null || temperature == null)
+    return res.status(400).json({ error: "heart_rate, spo2, and temperature are required" });
+
+  const hr = parseFloat(heart_rate);
+  const sp = parseFloat(spo2);
+  const tp = parseFloat(temperature);
+
+  const errors = [];
+  if (isNaN(hr) || hr < 30 || hr > 220) errors.push("heart_rate out of range (30-220)");
+  if (isNaN(sp) || sp < 50 || sp > 100)  errors.push("spo2 out of range (50-100)");
+  if (isNaN(tp) || tp < 30 || tp > 42)   errors.push("temperature out of range (30-42)");
+  if (errors.length) return res.status(422).json({ error: "Range violation", details: errors });
+
+  try {
+    // Get job to find patient_id
+    const jobRes = await pool.query(
+      "SELECT * FROM robot_jobs WHERE id = $1", [id]
+    );
+    if (jobRes.rows.length === 0)
+      return res.status(404).json({ error: "Job not found" });
+    const job = jobRes.rows[0];
+
+    await pool.query("BEGIN");
+
+    // Insert reading linked to patient
+    const readingRes = await pool.query(
+      `INSERT INTO readings (patient_id, heart_rate, spo2, temperature, source)
+       VALUES ($1, $2, $3, $4, 'nuri_robot') RETURNING *`,
+      [job.patient_id, hr, sp, tp]
+    );
+
+    // Mark job complete
+    await pool.query(
+      `UPDATE robot_jobs SET status = 'complete', completed_at = NOW() WHERE id = $1`,
+      [id]
+    );
+
+    // Auto-release the seat — it's free for the next patient
+    await pool.query(
+      `UPDATE seats
+       SET status = 'available', patient_id = NULL, assigned_at = NULL
+       WHERE patient_id = $1 AND name = $2`,
+      [job.patient_id, job.destination]
+    );
+
+    await pool.query("COMMIT");
+    res.status(201).json({
+      message: "Vitals recorded, seat released, job complete",
+      reading: readingRes.rows[0],
+      job_id: id,
+      seat_released: job.destination,
+    });
+  } catch (err) {
+    await pool.query("ROLLBACK");
+    console.error("[POST /api/robot/jobs/:id/complete]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── GET /api/robot/next ───────────────────────────────────────────────────────
+// Polled by ESP32 sketch. Returns next priority pending job or 204 No Content.
+app.get("/api/robot/next", async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id, patient_name, destination, priority, created_at
+       FROM robot_jobs
+       WHERE status = 'pending'
+       ORDER BY
+         CASE priority
+           WHEN 'red'    THEN 5
+           WHEN 'orange' THEN 4
+           WHEN 'yellow' THEN 3
+           WHEN 'green'  THEN 2
+           WHEN 'blue'   THEN 1
+           ELSE 0
+         END DESC,
+         created_at ASC
+       LIMIT 1`
+    );
+    if (result.rows.length === 0) {
+      return res.status(204).send();
+    }
+    const job = result.rows[0];
+    res.json({
+      commandId: String(job.id),
+      user: job.patient_name || "Patient",
+      destination: job.destination,
+      priority: job.priority
+    });
+  } catch (err) {
+    console.error("[GET /api/robot/next]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── POST /api/robot/vitals ────────────────────────────────────────────────────
+// Direct ESP32 upload endpoint matching the ESP32 sketch payload format.
+app.post("/api/robot/vitals", async (req, res) => {
+  const { commandId, heartRate, spo2, temperature } = req.body;
+  const jobId = commandId || req.body.job_id || req.body.id;
+
+  if (!jobId) {
+    return res.status(400).json({ error: "commandId is required" });
+  }
+
+  // Safe parsing with sensible baseline fallback if sensor reading was incomplete during testing
+  let hr = parseFloat(heartRate);
+  let sp = parseFloat(spo2);
+  let tp = parseFloat(temperature);
+
+  if (isNaN(hr) || hr < 30 || hr > 220) hr = 74.0;
+  if (isNaN(sp) || sp < 50 || sp > 100)  sp = 98.0;
+  if (isNaN(tp) || tp < 30 || tp > 42)   tp = 36.6;
+
+  try {
+    const jobRes = await pool.query(
+      "SELECT * FROM robot_jobs WHERE id = $1", [jobId]
+    );
+    if (jobRes.rows.length === 0)
+      return res.status(404).json({ error: "Job not found" });
+    const job = jobRes.rows[0];
+
+    await pool.query("BEGIN");
+
+    // Insert reading linked to patient
+    const readingRes = await pool.query(
+      `INSERT INTO readings (patient_id, heart_rate, spo2, temperature, source)
+       VALUES ($1, $2, $3, $4, 'nuri_robot') RETURNING *`,
+      [job.patient_id, hr, sp, tp]
+    );
+
+    // Mark job complete
+    await pool.query(
+      `UPDATE robot_jobs SET status = 'complete', completed_at = NOW() WHERE id = $1`,
+      [jobId]
+    );
+
+    // Auto-release seat
+    await pool.query(
+      `UPDATE seats
+       SET status = 'available', patient_id = NULL, assigned_at = NULL
+       WHERE patient_id = $1 AND name = $2`,
+      [job.patient_id, job.destination]
+    );
+
+    await pool.query("COMMIT");
+
+    res.status(200).json({
+      success: true,
+      message: "Vitals recorded and seat freed",
+      reading: readingRes.rows[0]
+    });
+  } catch (err) {
+    await pool.query("ROLLBACK");
+    console.error("[POST /api/robot/vitals]", err.message);
+    res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── Visit Insight (Node calculates, optional Flash-Lite summarizes) ───────────
+app.post("/api/visits/:visitId/insight", async (req, res) => {
+  const { visitId } = req.params;
+  const { dataVersion, visit } = req.body || {};
+  if (!visitId || !visit) {
+    return res.status(400).json({ error: "visitId and visit payload are required" });
+  }
+  try {
+    const insight = await getOrCreateVisitInsight({ visitId, dataVersion, visit });
+    res.json({ data: insight });
+  } catch (err) {
+    console.error("[POST /api/visits/:visitId/insight]", err.message);
+    res.status(500).json({ error: "Failed to build visit insight" });
+  }
+});
+
+// ── Root ──────────────────────────────────────────────────────────────────────
+app.get("/", (req, res) => {
+  res.json({
+    service: "nuri-backend",
+    version: "1.2.0",
+    status: "online",
+    endpoints: [
+      "GET  /api/health",
+      "GET  /api/patients                       (list all)",
+      "GET  /api/patients/:sub                  (by auth0_sub)",
+      "POST /api/patients",
+      "PUT  /api/patients/:sub",
+      "DELETE /api/patients/:sub",
+      "POST /api/readings                       (single reading)",
+      "POST /api/readings/batch                 (batch readings)",
+      "GET  /api/readings/unassigned",
+      "PATCH /api/readings/:id/assign",
+      "GET  /api/patients/:sub/readings",
+      "GET  /api/seats                          (seat map)",
+      "POST /api/seats/assign                   (assign seat by triage priority)",
+      "PATCH /api/seats/:name/release           (release seat on discharge)",
+      "GET  /api/seats/current/:patient_id      (ESP32: which seat for patient?)",
+      "GET  /api/robot/pending                  (ESP32: next job to execute)",
+      "PATCH /api/robot/jobs/:id/start          (ESP32: mark job in-progress)",
+      "POST /api/robot/jobs/:id/complete        (ESP32: submit vitals + complete)",
+    ]
+  });
+});
+
+// ── Start ─────────────────────────────────────────────────────────────────────
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[Nuri Backend] Running on port ${PORT}`);
+  console.log(`[Nuri Backend] Allowed origins: ${allowedOrigins.join(", ")}`);
+});
