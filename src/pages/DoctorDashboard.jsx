@@ -188,6 +188,8 @@ export default function DoctorDashboard({ darkMode, setDarkMode }) {
   // Backend polling & connection state
   const [backendReadings, setBackendReadings] = useState([]);
   const [unassignedReadings, setUnassignedReadings] = useState([]);
+  const [visitInsight, setVisitInsight] = useState(null);
+  const insightCacheRef = useRef(new Map());
   const [seats, setSeats] = useState(null);
   const [queueOnline, setQueueOnline] = useState(true);
   const [lastUpdated, setLastUpdated] = useState(null);
@@ -383,6 +385,85 @@ export default function DoctorDashboard({ darkMode, setDarkMode }) {
 
   const vitals = resolveVitals();
   const hasMissingVital = vitals && ["hr", "spo2", "temp"].some((k) => vitals[k]?.state !== "measured");
+
+  // Non-blocking background visit insight (cached by visitId + dataVersion)
+  const insightVersion = selectedPatient
+    ? JSON.stringify({
+        hr: vitals?.hr?.value ?? null,
+        spo2: vitals?.spo2?.value ?? null,
+        temp: vitals?.temp?.value ?? null,
+        bp: vitals?.bp?.value ?? null,
+        cc: selectedPatient.triage?.chiefComplaint || "",
+      })
+    : null;
+
+  useEffect(() => {
+    if (!selectedPatient || !insightVersion) {
+      setVisitInsight(null);
+      return;
+    }
+
+    const cacheKey = `${selectedPatient.id}::${insightVersion}`;
+    if (insightCacheRef.current.has(cacheKey)) {
+      setVisitInsight(insightCacheRef.current.get(cacheKey));
+      return;
+    }
+
+    const prevList = selectedPatient.previousVisits
+      || backendReadings.slice(1, 4).map((r) => ({
+        date: new Date(r.timestamp).toLocaleDateString([], { day: "2-digit", month: "short", year: "numeric" }),
+        hr: r.heart_rate,
+        spo2: r.spo2,
+        temp: r.temperature,
+      }));
+
+    const buildPlainFallback = () => {
+      const recorded = ["hr", "spo2", "temp", "bp"]
+        .filter((k) => vitals?.[k]?.value != null && vitals?.[k]?.state !== "failed")
+        .map((k) => `${k.toUpperCase()} ${vitals[k].value} ${vitals[k].unit}`);
+      const missing = ["hr", "spo2", "temp", "bp"]
+        .filter((k) => vitals?.[k]?.value == null || vitals?.[k]?.state === "failed")
+        .map((k) => k.toUpperCase());
+      const parts = [];
+      if (recorded.length) parts.push(`Recorded: ${recorded.join(", ")}.`);
+      if (missing.length) parts.push(`Not recorded: ${missing.join(", ")}.`);
+      return {
+        summary: parts.join(" ") || "No vitals recorded for this visit yet.",
+        source: "plain",
+      };
+    };
+
+    const controller = new AbortController();
+    fetch(`${BACKEND_URL}/api/visits/${encodeURIComponent(selectedPatient.id)}/insight`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        dataVersion: insightVersion,
+        visit: {
+          chiefComplaint: selectedPatient.triage?.chiefComplaint || null,
+          readings: vitals,
+          previousVisits: prevList,
+        },
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error("Insight unavailable"))))
+      .then((json) => {
+        if (json?.data) {
+          insightCacheRef.current.set(cacheKey, json.data);
+          setVisitInsight(json.data);
+        }
+      })
+      .catch((err) => {
+        if (err.name === "AbortError") return;
+        const fallback = buildPlainFallback();
+        insightCacheRef.current.set(cacheKey, fallback);
+        setVisitInsight(fallback);
+      });
+
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPatient?.id, insightVersion]);
 
   // Doctor workflow actions
   const updateVisit = (patientId, patch) => {
@@ -860,6 +941,21 @@ export default function DoctorDashboard({ darkMode, setDarkMode }) {
 
               {/* Reported Symptoms (priority shown once in header above) */}
               <PatientTriageDetailCard surveyData={selectedPatient.triage} darkMode={darkMode} hidePriority />
+
+              {/* Non-blocking Visit Summary (Node facts + optional server summary) */}
+              {visitInsight && (
+                <div className={`rounded-2xl px-5 py-3.5 border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                  darkMode ? "bg-[#182231] border-[#253247]" : "bg-white border-[#E2E8F0] shadow-2xs"
+                }`}>
+                  <p className="text-[#172334] dark:text-[#F2F5FA] leading-relaxed">
+                    <span className="font-semibold mr-1.5">Visit summary:</span>
+                    <span className="text-[#465569] dark:text-[#AAB7C8]">{visitInsight.summary}</span>
+                  </p>
+                  <span className="text-[11px] text-[#465569] dark:text-[#AAB7C8] shrink-0">
+                    {visitInsight.source === "flash-lite" ? "AI summary (verify)" : "Fact summary"}
+                  </span>
+                </div>
+              )}
 
               {/* This visit's vitals + Previous readings link */}
               <div className={`rounded-2xl p-5 border space-y-4 ${

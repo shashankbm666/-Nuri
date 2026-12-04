@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
 import pool from "./db.js";
+import { getOrCreateVisitInsight } from "./visitInsight.js";
 
 dotenv.config();
 
@@ -882,6 +883,22 @@ app.post("/api/robot/vitals", async (req, res) => {
     await pool.query("ROLLBACK");
     console.error("[POST /api/robot/vitals]", err.message);
     res.status(500).json({ error: "Internal server error" });
+  }
+});
+
+// ── Visit Insight (Node calculates, optional Flash-Lite summarizes) ───────────
+app.post("/api/visits/:visitId/insight", async (req, res) => {
+  const { visitId } = req.params;
+  const { dataVersion, visit } = req.body || {};
+  if (!visitId || !visit) {
+    return res.status(400).json({ error: "visitId and visit payload are required" });
+  }
+  try {
+    const insight = await getOrCreateVisitInsight({ visitId, dataVersion, visit });
+    res.json({ data: insight });
+  } catch (err) {
+    console.error("[POST /api/visits/:visitId/insight]", err.message);
+    res.status(500).json({ error: "Failed to build visit insight" });
   }
 });
 
